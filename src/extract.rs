@@ -24,7 +24,10 @@ pub fn extract_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
         }
         from = at + 1;
     }
-    Err(format!("the model did not answer valid JSON. Answer: {}", clip(text)))
+    Err(format!(
+        "the model did not answer valid JSON. Answer: {}",
+        clip(text)
+    ))
 }
 
 /// Removes the blocks that carry no answer: reasoning, control tokens, and the outer whitespace.
@@ -34,13 +37,20 @@ fn strip_reasoning(text: &str) -> String {
     loop {
         // `<think>...</think>` and `<thinking>...</thinking>`, case-insensitive.
         let lower = rest.to_ascii_lowercase();
-        let open = lower.find("<think>").map(|at| (at, 7)).or_else(|| lower.find("<thinking>").map(|at| (at, 10)));
+        let open = lower
+            .find("<think>")
+            .map(|at| (at, 7))
+            .or_else(|| lower.find("<thinking>").map(|at| (at, 10)));
         match open {
             Some((at, open_len)) => {
                 out.push_str(&rest[..at]);
                 let after = &rest[at + open_len..];
                 let after_lower = after.to_ascii_lowercase();
-                let close_tag = if open_len == 7 { "</think>" } else { "</thinking>" };
+                let close_tag = if open_len == 7 {
+                    "</think>"
+                } else {
+                    "</thinking>"
+                };
                 match after_lower.find(close_tag) {
                     Some(end) => rest = &after[end + close_tag.len()..],
                     None => {
@@ -60,7 +70,9 @@ fn strip_reasoning(text: &str) -> String {
     while i < chars.len() {
         if chars[i] == '<' && chars.get(i + 1) == Some(&'|') {
             // Skip to `|>`; an unterminated token is kept as plain text.
-            if let Some(end) = (i + 2..chars.len().saturating_sub(1)).find(|&j| chars[j] == '|' && chars[j + 1] == '>') {
+            if let Some(end) = (i + 2..chars.len().saturating_sub(1))
+                .find(|&j| chars[j] == '|' && chars[j + 1] == '>')
+            {
                 i = end + 2;
                 continue;
             }
@@ -75,7 +87,10 @@ fn strip_reasoning(text: &str) -> String {
 fn json_fence(body: &str) -> Option<String> {
     let start = body.find("```")?;
     let after = &body[start + 3..];
-    let after = after.strip_prefix("json").or_else(|| after.strip_prefix("JSON")).unwrap_or(after);
+    let after = after
+        .strip_prefix("json")
+        .or_else(|| after.strip_prefix("JSON"))
+        .unwrap_or(after);
     let end = after.find("```")?;
     Some(after[..end].trim().to_string())
 }
@@ -151,9 +166,16 @@ fn drop_trailing_commas(text: &str) -> String {
 
 /// A short, single-line preview of the answer, for the error message.
 fn clip(text: &str) -> String {
-    let flat: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
     let clipped: String = flat.trim().chars().take(160).collect();
-    if flat.trim().chars().count() > 160 { format!("{clipped}…") } else { clipped }
+    if flat.trim().chars().count() > 160 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
 }
 
 #[cfg(test)]
@@ -185,7 +207,10 @@ mod tests {
         let got: Items = extract_json(raw).expect("after think");
         assert_eq!(got.items, ["a"]);
         let raw = "<THINKING>json</THINKING>{\"items\":[\"b\"]}";
-        assert_eq!(extract_json::<Items>(raw).expect("case-insensitive").items, ["b"]);
+        assert_eq!(
+            extract_json::<Items>(raw).expect("case-insensitive").items,
+            ["b"]
+        );
     }
 
     /// Gateways add harmony/channel control tokens around the answer.
@@ -200,7 +225,10 @@ mod tests {
         let raw = "Here is the map:\n```json\n{\"items\":[\"d\"]}\n```\nAnything else?";
         assert_eq!(extract_json::<Items>(raw).expect("fence").items, ["d"]);
         let raw = "```\n{\"items\":[\"e\"]}\n```";
-        assert_eq!(extract_json::<Items>(raw).expect("untagged fence").items, ["e"]);
+        assert_eq!(
+            extract_json::<Items>(raw).expect("untagged fence").items,
+            ["e"]
+        );
     }
 
     /// Prose before the JSON, and a second object after it: the first complete block wins.
@@ -214,20 +242,29 @@ mod tests {
     #[test]
     fn braces_inside_strings_do_not_count() {
         let raw = r#"{"items":["a } b { c"]}"#;
-        assert_eq!(extract_json::<Items>(raw).expect("braces").items, ["a } b { c"]);
+        assert_eq!(
+            extract_json::<Items>(raw).expect("braces").items,
+            ["a } b { c"]
+        );
     }
 
     #[test]
     fn trailing_commas_are_dropped() {
         let raw = "{\"items\":[\"h\",\"i\",],}";
-        assert_eq!(extract_json::<Items>(raw).expect("trailing").items, ["h", "i"]);
+        assert_eq!(
+            extract_json::<Items>(raw).expect("trailing").items,
+            ["h", "i"]
+        );
     }
 
     /// The comma-dropper must not touch a comma inside a string that is followed by a bracket.
     #[test]
     fn a_comma_inside_a_string_survives() {
         let raw = r#"{"items":["a,}"]}"#;
-        assert_eq!(extract_json::<Items>(raw).expect("string comma").items, ["a,}"]);
+        assert_eq!(
+            extract_json::<Items>(raw).expect("string comma").items,
+            ["a,}"]
+        );
     }
 
     #[test]
@@ -241,7 +278,8 @@ mod tests {
     /// Something that is not JSON at all is an error that shows what arrived.
     #[test]
     fn no_json_is_an_error_with_the_answer_in_it() {
-        let error = extract_json::<Items>("desculpe, não posso ajudar com isso").expect_err("must fail");
+        let error =
+            extract_json::<Items>("desculpe, não posso ajudar com isso").expect_err("must fail");
         assert!(error.contains("desculpe"), "{error}");
     }
 
