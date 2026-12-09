@@ -235,10 +235,18 @@ impl Connection {
             .map_err(|e| e.to_string())
     }
 
+    /// Stores `key` in the OS keychain for this connection.
+    ///
+    /// A blank `key` (empty or only whitespace) stores nothing and returns `Ok(())`: the key
+    /// already saved stays. The connections form never shows the saved key back, so saving the
+    /// form again without retyping it hands over an empty field, and writing that would erase a
+    /// working key. To remove the key, call [`Connection::clear_key`].
     pub fn set_key(&self, app: &App, key: &str) -> Result<(), String> {
-        self.keyring_entry(app)?
-            .set_password(key)
-            .map_err(|e| e.to_string())
+        store_typed_key(key, |key| {
+            self.keyring_entry(app)?
+                .set_password(key)
+                .map_err(|e| e.to_string())
+        })
     }
 
     pub fn key(&self, app: &App) -> Result<String, String> {
@@ -271,6 +279,18 @@ impl Connection {
             base
         }
     }
+}
+
+/// What [`Connection::set_key`] does with the key the user typed, with the keychain write behind
+/// `write` (so the rule can be tested without touching the real keychain).
+fn store_typed_key(
+    key: &str,
+    write: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Ok(());
+    }
+    write(key)
 }
 
 /// A result arriving on a background thread. The UI polls `poll` every frame.
@@ -723,6 +743,38 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The connections form never shows the saved key back, so saving it again without retyping
+    /// hands over an empty field: that must keep the stored key, not overwrite it with nothing.
+    #[test]
+    fn a_blank_key_keeps_the_stored_one() {
+        for blank in ["", "   ", "\t\n"] {
+            let mut written = None;
+            let result = store_typed_key(blank, |key| {
+                written = Some(key.to_owned());
+                Ok(())
+            });
+            assert_eq!(result, Ok(()));
+            assert_eq!(written, None, "blank key {blank:?} was written");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_is_stored() {
+        let mut written = None;
+        let result = store_typed_key("sk-new", |key| {
+            written = Some(key.to_owned());
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(written.as_deref(), Some("sk-new"));
+    }
+
+    #[test]
+    fn a_keychain_failure_is_reported() {
+        let result = store_typed_key("sk-new", |_| Err("locked".to_owned()));
+        assert_eq!(result, Err("locked".to_owned()));
+    }
 
     #[test]
     fn parses_a_chat_answer() {
