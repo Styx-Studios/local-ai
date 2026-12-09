@@ -235,10 +235,33 @@ impl Connection {
             .map_err(|e| e.to_string())
     }
 
+    /// Stores `key` in the OS keychain for this connection.
+    ///
+    /// A blank `key` (empty or only whitespace) writes nothing. The connections form never shows
+    /// the saved key back, so saving the form again without retyping it hands over an empty field,
+    /// and writing that would erase a working key. What happens instead depends on the connection
+    /// saved under the same id in the connections file, which callers must call this **before**
+    /// rewriting ([`Connection::save_all`]):
+    ///
+    /// - same provider and same base URL (compared after trimming spaces and a trailing `/`): the
+    ///   stored key stays;
+    /// - another provider or another base URL, or no connection saved with this id: the stored key
+    ///   is removed, so a key saved for one destination is never sent to another;
+    /// - the connections file can't be read: nothing is removed and the error comes back.
+    ///
+    /// To remove the key outright, call [`Connection::clear_key`].
     pub fn set_key(&self, app: &App, key: &str) -> Result<(), String> {
-        self.keyring_entry(app)?
-            .set_password(key)
-            .map_err(|e| e.to_string())
+        store_typed_key(
+            self,
+            key,
+            || Self::load_all(app),
+            |key| {
+                self.keyring_entry(app)?
+                    .set_password(key)
+                    .map_err(|e| e.to_string())
+            },
+            || self.clear_key(app),
+        )
     }
 
     pub fn key(&self, app: &App) -> Result<String, String> {
@@ -270,6 +293,48 @@ impl Connection {
         } else {
             base
         }
+    }
+}
+
+/// What a blank key does to the key already stored for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlankKey {
+    /// The stored key belongs to this same destination: it stays.
+    Keep,
+    /// The stored key (if any) was saved for another destination, or for nothing on record: it goes.
+    Clear,
+}
+
+/// Whether a blank key keeps the stored one: only when `new` goes to the same provider and the
+/// same base URL as the connection `saved` under its id.
+fn blank_key_action(saved: Option<&Connection>, new: &Connection) -> BlankKey {
+    match saved {
+        Some(saved)
+            if saved.provider.trim() == new.provider.trim()
+                && saved.effective_base() == new.effective_base() =>
+        {
+            BlankKey::Keep
+        }
+        _ => BlankKey::Clear,
+    }
+}
+
+/// What [`Connection::set_key`] does with the key the user typed for `new`, with the connections
+/// file and the keychain behind closures (so the rule can be tested without touching either).
+fn store_typed_key(
+    new: &Connection,
+    key: &str,
+    load_saved: impl FnOnce() -> Result<Vec<Connection>, String>,
+    write: impl FnOnce(&str) -> Result<(), String>,
+    clear: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !key.trim().is_empty() {
+        return write(key);
+    }
+    let all = load_saved()?;
+    match blank_key_action(all.iter().find(|saved| saved.id == new.id), new) {
+        BlankKey::Keep => Ok(()),
+        BlankKey::Clear => clear(),
     }
 }
 
@@ -322,7 +387,7 @@ fn uuid_v4() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let bits = (nanos as u128) ^ ((counter as u128) << 64) ^ 0x9E37_79B9_7F4A_7C15_1234_5678_9ABC_DEF0;
+    let bits = nanos ^ ((counter as u128) << 64) ^ 0x9E37_79B9_7F4A_7C15_1234_5678_9ABC_DEF0;
     let mut bytes = bits.to_be_bytes();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -383,7 +448,7 @@ fn parse_gemini_models(body: &str) -> Result<Vec<String>, String> {
             model
                 .get("supportedGenerationMethods")
                 .and_then(|methods| methods.as_array())
-                .map_or(true, |methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
+                .is_none_or(|methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
         })
         .filter_map(|model| model.get("name").and_then(|name| name.as_str()).map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned()))
         .collect();
@@ -723,6 +788,157 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn conn(provider: &str, base_url: &str) -> Connection {
+        Connection {
+            id: "localtest".into(),
+            provider: provider.into(),
+            label: String::new(),
+            base_url: base_url.into(),
+            model: "m".into(),
+        }
+    }
+
+    /// What [`store_typed_key`] did: the key written, and whether the stored one was cleared.
+    #[derive(Debug, Default, PartialEq)]
+    struct Effect {
+        written: Option<String>,
+        cleared: bool,
+    }
+
+    /// Runs [`store_typed_key`] against `saved` (the connections file) with recording closures.
+    fn store(
+        new: &Connection,
+        key: &str,
+        saved: Result<Vec<Connection>, String>,
+    ) -> (Result<(), String>, Effect) {
+        let mut effect = Effect::default();
+        let written = &mut effect.written;
+        let cleared = &mut effect.cleared;
+        let result = store_typed_key(
+            new,
+            key,
+            || saved,
+            |key| {
+                *written = Some(key.to_owned());
+                Ok(())
+            },
+            || {
+                *cleared = true;
+                Ok(())
+            },
+        );
+        (result, effect)
+    }
+
+    /// The connections form never shows the saved key back, so saving it again without retyping
+    /// hands over an empty field: that must keep the stored key, not overwrite it with nothing.
+    #[test]
+    fn a_blank_key_keeps_the_stored_one() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        for blank in ["", "   ", "\t\n"] {
+            let (result, effect) = store(&openai, blank, Ok(vec![openai.clone()]));
+            assert_eq!(result, Ok(()));
+            assert_eq!(effect, Effect::default(), "blank key {blank:?}");
+        }
+    }
+
+    /// A blank key for another destination removes the stored key: it was saved for the old one.
+    #[test]
+    fn a_blank_key_for_another_destination_clears_the_stored_one() {
+        let saved = conn("openai", "https://api.openai.com/v1");
+        let ollama = conn("custom", "http://localhost:11434/v1");
+        let (result, effect) = store(&ollama, "", Ok(vec![saved]));
+        assert_eq!(result, Ok(()));
+        let cleared = Effect {
+            written: None,
+            cleared: true,
+        };
+        assert_eq!(effect, cleared);
+    }
+
+    /// A broken connections file can't tell which destination the key was for: nothing is removed.
+    #[test]
+    fn a_blank_key_with_an_unreadable_file_removes_nothing() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        let (result, effect) = store(&openai, "", Err("broken".into()));
+        assert_eq!(result, Err("broken".to_owned()));
+        assert_eq!(effect, Effect::default());
+    }
+
+    #[test]
+    fn a_typed_key_is_stored() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        let (result, effect) = store(&openai, "sk-new", Err("not read".into()));
+        assert_eq!(result, Ok(()));
+        let written = Effect {
+            written: Some("sk-new".into()),
+            cleared: false,
+        };
+        assert_eq!(effect, written);
+    }
+
+    #[test]
+    fn a_keychain_failure_is_reported() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        let result = store_typed_key(
+            &openai,
+            "sk-new",
+            || Ok(Vec::new()),
+            |_| Err("locked".to_owned()),
+            || Ok(()),
+        );
+        assert_eq!(result, Err("locked".to_owned()));
+    }
+
+    #[test]
+    fn the_same_destination_keeps_the_key() {
+        let saved = conn("openai", "https://api.openai.com/v1");
+        assert_eq!(blank_key_action(Some(&saved), &saved), BlankKey::Keep);
+    }
+
+    #[test]
+    fn another_base_clears_the_key() {
+        let saved = conn("custom", "https://gateway.example/v1");
+        let new = conn("custom", "https://other.example/v1");
+        assert_eq!(blank_key_action(Some(&saved), &new), BlankKey::Clear);
+    }
+
+    #[test]
+    fn another_provider_with_the_same_base_clears_the_key() {
+        let saved = conn("openai", "https://api.openai.com/v1");
+        let new = conn("custom", "https://api.openai.com/v1");
+        assert_eq!(blank_key_action(Some(&saved), &new), BlankKey::Clear);
+    }
+
+    /// The comparison is on the effective base: spaces, a trailing `/` and an empty base that
+    /// stands for the provider's own default are the same destination.
+    #[test]
+    fn spacing_and_a_trailing_slash_are_the_same_base() {
+        let saved = conn("openai", "https://api.openai.com/v1");
+        let same = [
+            " https://api.openai.com/v1/ ",
+            "https://api.openai.com/v1/",
+            "",
+        ];
+        for base in same {
+            let action = blank_key_action(Some(&saved), &conn("openai", base));
+            assert_eq!(action, BlankKey::Keep, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn no_saved_connection_clears_the_key() {
+        let new = conn("openai", "https://api.openai.com/v1");
+        assert_eq!(blank_key_action(None, &new), BlankKey::Clear);
+    }
+
+    #[test]
+    fn remote_to_localhost_clears_the_key() {
+        let saved = conn("custom", "https://gateway.example/v1");
+        let new = conn("custom", "http://localhost:11434/v1");
+        assert_eq!(blank_key_action(Some(&saved), &new), BlankKey::Clear);
+    }
 
     #[test]
     fn parses_a_chat_answer() {
