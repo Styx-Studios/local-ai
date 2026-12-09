@@ -387,7 +387,7 @@ fn uuid_v4() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let bits = (nanos as u128) ^ ((counter as u128) << 64) ^ 0x9E37_79B9_7F4A_7C15_1234_5678_9ABC_DEF0;
+    let bits = nanos ^ ((counter as u128) << 64) ^ 0x9E37_79B9_7F4A_7C15_1234_5678_9ABC_DEF0;
     let mut bytes = bits.to_be_bytes();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -448,7 +448,7 @@ fn parse_gemini_models(body: &str) -> Result<Vec<String>, String> {
             model
                 .get("supportedGenerationMethods")
                 .and_then(|methods| methods.as_array())
-                .map_or(true, |methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
+                .is_none_or(|methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
         })
         .filter_map(|model| model.get("name").and_then(|name| name.as_str()).map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned()))
         .collect();
