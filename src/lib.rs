@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub mod extract;
+pub mod lang;
 
 /// How long a request may spend resolving DNS, and then connecting. A provider that is down or a
 /// name that does not resolve must fail fast, not leave a worker thread waiting.
