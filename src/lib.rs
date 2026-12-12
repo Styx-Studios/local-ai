@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub mod extract;
+pub mod lang;
 
 /// How long a request may spend resolving DNS, and then connecting. A provider that is down or a
 /// name that does not resolve must fail fast, not leave a worker thread waiting.
@@ -681,12 +682,8 @@ fn read_stream(
             // A provider that ignored `stream` sends the plain chat JSON: read it whole.
             Err(_) => return parse_chat(data),
         };
-        if let Some(error) = value.get("error") {
-            let message = error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("unknown provider error");
-            return Err(message.to_owned());
+        if let Some(error) = body_error(&value) {
+            return Err(error);
         }
         // A non-streaming answer inside a `data:` line: the whole chat JSON, done.
         if value.pointer("/choices/0/message/content").is_some() {
@@ -707,29 +704,15 @@ fn read_stream(
     }
 }
 
-/// The provider's reason for a non-2xx answer: the `error.message` every OpenAI-compatible gateway
-/// sends, else the raw body, else the status. Never empty, so the caller always has something to
-/// show the user.
+/// The provider's reason for a non-2xx answer, always after `HTTP {status}` (the apps' error panel
+/// reads the status from there): the message the JSON body carries (see [`error_reason`]), else
+/// the raw body, else nothing. Never empty, so the caller always has something to show the user.
 fn provider_error(status: impl std::fmt::Display, body: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        let error = value.get("error");
-        // The most useful reason first: OpenRouter puts the upstream provider's own message in
-        // `error.metadata.raw` (the plain `error.message` there is only "Provider returned error"),
-        // then the usual `error.message`, then a top-level `message`.
-        let message = error
-            .and_then(|e| e.get("metadata"))
-            .and_then(|m| m.get("raw"))
-            .and_then(|r| r.as_str())
-            .or_else(|| error.and_then(|e| e.get("message")).and_then(|m| m.as_str()))
-            .or_else(|| value.get("message").and_then(|m| m.as_str()));
-        if let Some(message) = message {
-            // The provider name turns "rate-limited" into something actionable.
-            let provider = error.and_then(|e| e.get("metadata")).and_then(|m| m.get("provider_name")).and_then(|p| p.as_str());
-            return match provider {
-                Some(provider) => format!("{provider}: {message}"),
-                None => message.to_owned(),
-            };
-        }
+    let reason = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| error_reason(&value));
+    if let Some(reason) = reason {
+        return format!("HTTP {status}: {reason}");
     }
     let text = body.trim();
     if text.is_empty() {
@@ -739,17 +722,54 @@ fn provider_error(status: impl std::fmt::Display, body: &str) -> String {
     }
 }
 
+/// The reason an error JSON gives, most useful first: OpenRouter puts the upstream provider's own
+/// message in `error.metadata.raw` (the plain `error.message` there is only "Provider returned
+/// error"), then the usual `error.message`, then a top-level `message`. The provider name, when
+/// there is one, goes in front: it turns "rate-limited" into something actionable.
+fn error_reason(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error");
+    let metadata = error.and_then(|e| e.get("metadata"));
+    let message = metadata
+        .and_then(|m| m.get("raw"))
+        .and_then(|r| r.as_str())
+        .or_else(|| error.and_then(|e| e.get("message")).and_then(|m| m.as_str()))
+        .or_else(|| value.get("message").and_then(|m| m.as_str()))?;
+    let provider = metadata
+        .and_then(|m| m.get("provider_name"))
+        .and_then(|p| p.as_str());
+    Some(match provider {
+        Some(provider) => format!("{provider}: {message}"),
+        None => message.to_owned(),
+    })
+}
+
+/// The error a 200 body carries (an SSE `data: {"error": ...}` event, or a plain chat answer that
+/// is an error), `None` when it carries none. Such an error has no HTTP status of its own: a
+/// numeric `error.code` (or `error.status`) that is an HTTP status stands in for it, written the
+/// way [`provider_error`] writes a real one; a string code (`"invalid_api_key"`) leaves the message
+/// as it is.
+fn body_error(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error")?;
+    let reason = error_reason(value).unwrap_or_else(|| "unknown provider error".to_owned());
+    let status = ["code", "status"]
+        .iter()
+        .filter_map(|key| error.get(*key).and_then(serde_json::Value::as_u64))
+        .filter_map(|code| u16::try_from(code).ok())
+        .filter(|code| (100..=599).contains(code))
+        .find_map(|code| ureq::http::StatusCode::from_u16(code).ok());
+    Some(match status {
+        Some(status) => format!("HTTP {status}: {reason}"),
+        None => reason,
+    })
+}
+
 /// The one shape every OpenAI-compatible chat answer takes. A provider error body has no
 /// choices: surface its text so the panel can show why.
 fn parse_chat(body: &str) -> Result<String, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
-    if let Some(err) = value.get("error") {
-        let message = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("unknown provider error");
-        return Err(message.to_owned());
+    if let Some(error) = body_error(&value) {
+        return Err(error);
     }
     value
         .pointer("/choices/0/message/content")
@@ -958,16 +978,71 @@ mod tests {
     fn a_provider_error_prefers_the_raw_metadata_reason() {
         let body = r#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"google/gemma-4-31b-it:free is temporarily rate-limited upstream.","provider_name":"Google AI Studio"}}}"#;
         let error = provider_error(429, body);
+        assert!(error.starts_with("HTTP 429: "), "{error}");
         assert!(error.contains("Google AI Studio"), "{error}");
         assert!(error.contains("temporarily rate-limited upstream"), "{error}");
         assert!(!error.contains("Provider returned error"), "{error}");
     }
 
-    /// A plain provider error (no metadata) keeps its own message.
+    /// A plain provider error (no metadata) keeps its own message, after the status.
     #[test]
     fn a_plain_provider_error_keeps_its_message() {
         let body = r#"{"error":{"message":"invalid api key"}}"#;
-        assert_eq!(provider_error(401, body), "invalid api key");
+        assert_eq!(provider_error(401, body), "HTTP 401: invalid api key");
+    }
+
+    /// The status stays in front of the message the JSON carried, in the `StatusCode` display the
+    /// panel's reader expects (`HTTP 401 Unauthorized: ...`).
+    #[test]
+    fn a_json_provider_error_keeps_the_status() {
+        let status = ureq::http::StatusCode::UNAUTHORIZED;
+        let body = r#"{"error":{"message":"invalid api key"}}"#;
+        assert_eq!(provider_error(status, body), "HTTP 401 Unauthorized: invalid api key");
+    }
+
+    #[test]
+    fn an_openrouter_rate_limit_keeps_the_status_and_the_upstream_reason() {
+        let status = ureq::http::StatusCode::TOO_MANY_REQUESTS;
+        let body = r#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"rate-limited upstream.","provider_name":"Google AI Studio"}}}"#;
+        assert_eq!(
+            provider_error(status, body),
+            "HTTP 429 Too Many Requests: Google AI Studio: rate-limited upstream."
+        );
+    }
+
+    /// An error inside a 200 stream has no status of its own: a numeric `code` that is an HTTP
+    /// status stands in for it.
+    #[test]
+    fn a_stream_error_with_a_numeric_code_gets_the_status() {
+        let body = "data: {\"error\":{\"message\":\"slow down\",\"code\":429}}\n";
+        let error = read_stream(std::io::Cursor::new(body), &mut |_| {}).unwrap_err();
+        assert_eq!(error, "HTTP 429 Too Many Requests: slow down");
+    }
+
+    #[test]
+    fn a_stream_error_with_a_string_code_keeps_its_message() {
+        let body = "data: {\"error\":{\"message\":\"bad key\",\"code\":\"invalid_api_key\"}}\n";
+        let error = read_stream(std::io::Cursor::new(body), &mut |_| {}).unwrap_err();
+        assert_eq!(error, "bad key");
+    }
+
+    /// The stream and the plain chat body read the error the same way as a non-2xx answer: the
+    /// upstream reason and the provider name, not "Provider returned error".
+    #[test]
+    fn an_error_in_a_200_body_prefers_the_raw_metadata_reason() {
+        let body = r#"{"error":{"message":"Provider returned error","code":502,"metadata":{"raw":"upstream down","provider_name":"Chutes"}}}"#;
+        let expected = "HTTP 502 Bad Gateway: Chutes: upstream down";
+        assert_eq!(parse_chat(body).unwrap_err(), expected);
+        let stream = format!("data: {body}\n");
+        let error = read_stream(std::io::Cursor::new(stream), &mut |_| {}).unwrap_err();
+        assert_eq!(error, expected);
+    }
+
+    /// A number in `code` that is not an HTTP status is no status.
+    #[test]
+    fn a_code_outside_the_http_range_is_not_a_status() {
+        let body = r#"{"error":{"message":"odd","code":42}}"#;
+        assert_eq!(parse_chat(body).unwrap_err(), "odd");
     }
 
     #[test]
