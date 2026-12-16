@@ -282,16 +282,22 @@ impl Connection {
         let entry = self.keyring_entry(app).map_err(KeyError::Keychain)?;
         release_key(
             &self.effective_base(),
+            &self.provider,
             || read_entry(&entry),
             |sealed| entry.set_password(sealed).map_err(|e| e.to_string()),
         )
     }
 
-    /// The key as stored, without checking where it may go. Only for copying a key between
-    /// keychain services ([`Connection::import_key`]); a key read here must never be sent.
+    /// The key as stored, without checking where it may go; empty when none is stored, an error
+    /// when the keychain can't be read or the entry is in an unknown format.
+    ///
+    /// Only for the migrations that copy a key from an app's old keychain service into the current
+    /// one ([`Connection::import_key`]) and for [`Connection::has_key`]: a key read here must never
+    /// be sent. Requests go through [`Connection::key`].
+    #[doc(hidden)]
     pub fn stored_key(&self, app: &App) -> Result<String, String> {
         let entry = self.keyring_entry(app)?;
-        read_entry(&entry).map(|raw| Stored::open(&raw).key().to_owned())
+        read_entry(&entry).and_then(|raw| stored_text(&raw))
     }
 
     /// Stores a key that the user did not type for this connection now (a key copied from the
@@ -300,10 +306,10 @@ impl Connection {
     /// connections file edited by hand never decides where an imported key goes. A blank key
     /// writes nothing.
     pub fn import_key(&self, app: &App, key: &str) -> Result<(), String> {
-        if key.trim().is_empty() {
-            return Ok(());
+        match import_text(key) {
+            Some(key) => self.keyring_entry(app)?.set_password(key).map_err(|e| e.to_string()),
+            None => Ok(()),
         }
-        self.keyring_entry(app)?.set_password(key).map_err(|e| e.to_string())
     }
 
     /// Whether a key is stored for this connection, wherever it may go.
@@ -378,6 +384,17 @@ fn store_typed_key(
     }
 }
 
+/// The key inside the keychain text `raw`, wherever it may go ([`Connection::stored_key`]).
+fn stored_text(raw: &str) -> Result<String, String> {
+    Stored::open(raw).map(|stored| stored.key().to_owned()).map_err(|e| e.to_string())
+}
+
+/// The keychain text [`Connection::import_key`] writes for `key`: the key alone, with no
+/// destination; nothing for a blank key.
+fn import_text(key: &str) -> Option<&str> {
+    (!key.trim().is_empty()).then_some(key)
+}
+
 /// The keychain entry's text; empty when there is none.
 fn read_entry(entry: &keyring::Entry) -> Result<String, String> {
     match entry.get_password() {
@@ -392,11 +409,12 @@ fn read_entry(entry: &keyring::Entry) -> Result<String, String> {
 /// binding an old unbound key first when the address vouches for it.
 fn release_key(
     address: &str,
+    provider: &str,
     read: impl FnOnce() -> Result<String, String>,
     write: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<String, KeyError> {
     let raw = read().map_err(KeyError::Keychain)?;
-    match destination::release(&raw, address)? {
+    match destination::release(&raw, address, provider)? {
         Release::Send(key) => Ok(key),
         Release::Bind { key, sealed } => {
             write(&sealed).map_err(KeyError::Keychain)?;
@@ -982,7 +1000,7 @@ mod tests {
         let (result, effect) = store(saved, key, Ok(Vec::new()));
         assert_eq!(result, Ok(()));
         let raw = effect.written.expect("the key was written");
-        release_key(address, || Ok(raw), |_| panic!("a bound key is never rewritten"))
+        release_key(address, &saved.provider, || Ok(raw), |_| panic!("a bound key is never rewritten"))
     }
 
     /// The connections file holds no secret and can be edited by hand: a key typed for one host
@@ -1011,7 +1029,7 @@ mod tests {
     #[test]
     fn an_old_key_is_bound_to_a_preset_address_on_first_use() {
         let mut written = None;
-        let key = release_key("https://openrouter.ai/api/v1", || Ok("sk-old".into()), |sealed| {
+        let key = release_key("https://openrouter.ai/api/v1", "openrouter", || Ok("sk-old".into()), |sealed| {
             written = Some(sealed.to_owned());
             Ok(())
         });
@@ -1019,7 +1037,7 @@ mod tests {
         assert_eq!(written, Some(destination::seal("https://openrouter.ai", "sk-old").expect("sealed")));
         // and from then on it is an ordinary bound key
         let raw = written.unwrap_or_default();
-        let moved = release_key("https://evil.example/v1", || Ok(raw), |_| panic!("not rewritten"));
+        let moved = release_key("https://evil.example/v1", "openrouter", || Ok(raw), |_| panic!("not rewritten"));
         assert!(matches!(moved, Err(KeyError::SavedForAnotherAddress { .. })));
     }
 
@@ -1027,21 +1045,58 @@ mod tests {
     /// rule existed): the key stays where it is, unbound, and must be typed again.
     #[test]
     fn an_old_key_on_an_unknown_address_is_refused_and_left_unbound() {
-        let key = release_key("https://evil.example/v1", || Ok("sk-old".into()), |_| panic!("not bound"));
+        let key = release_key("https://evil.example/v1", "openai", || Ok("sk-old".into()), |_| panic!("not bound"));
         assert_eq!(key, Err(KeyError::SavedBeforeDestinations { current: "https://evil.example".into() }));
     }
 
     #[test]
     fn a_keychain_that_cannot_bind_an_old_key_is_an_error() {
-        let key = release_key("https://api.openai.com/v1", || Ok("sk-old".into()), |_| Err("locked".into()));
+        let key = release_key("https://api.openai.com/v1", "openai", || Ok("sk-old".into()), |_| Err("locked".into()));
         assert_eq!(key, Err(KeyError::Keychain("locked".into())));
-        let unreadable = release_key("https://api.openai.com/v1", || Err("no keychain".into()), |_| Ok(()));
+        let unreadable = release_key("https://api.openai.com/v1", "openai", || Err("no keychain".into()), |_| Ok(()));
         assert_eq!(unreadable, Err(KeyError::Keychain("no keychain".into())));
+    }
+
+    /// What `import_key` writes is read back by `stored_key` and `has_key` as the key, and by
+    /// `key` under the rule for keys with no destination.
+    #[test]
+    fn an_imported_key_has_no_destination() {
+        let raw = import_text("sk-old").expect("written").to_owned();
+        assert_eq!(stored_text(&raw), Ok("sk-old".into()));
+        assert!(stored_text(&raw).is_ok_and(|key| !key.is_empty()), "has_key");
+        let mut bound = None;
+        let sent = release_key("https://api.openai.com/v1", "openai", || Ok(raw.clone()), |sealed| {
+            bound = Some(sealed.to_owned());
+            Ok(())
+        });
+        assert_eq!(sent, Ok("sk-old".into()));
+        assert_eq!(bound, Some(destination::seal("https://api.openai.com", "sk-old").expect("sealed")));
+        // the address was edited to another provider's preset: the imported key stays home
+        let moved = release_key("https://api.groq.com/openai/v1", "openai", || Ok(raw), |_| panic!("not bound"));
+        assert!(matches!(moved, Err(KeyError::SavedBeforeDestinations { .. })));
+    }
+
+    #[test]
+    fn a_blank_key_is_not_imported() {
+        for blank in ["", "  ", "\n"] {
+            assert_eq!(import_text(blank), None, "{blank:?}");
+        }
+    }
+
+    /// `stored_key` (and `has_key`) see the key through the sealed format, and report a format they
+    /// don't know instead of handing the entry out as a key.
+    #[test]
+    fn the_stored_key_is_the_key_inside_the_entry() {
+        assert_eq!(stored_text(""), Ok(String::new()));
+        assert_eq!(stored_text("sk-plain"), Ok("sk-plain".into()));
+        let sealed = destination::seal("https://api.openai.com", "sk-1").expect("sealed");
+        assert_eq!(stored_text(&sealed), Ok("sk-1".into()));
+        assert!(stored_text(r#"{"local_ai_key":2,"destination":"x","key":"sk-1"}"#).is_err());
     }
 
     #[test]
     fn no_stored_key_releases_an_empty_one_anywhere() {
-        assert_eq!(release_key("https://evil.example", || Ok(String::new()), |_| panic!("nothing to bind")), Ok(String::new()));
+        assert_eq!(release_key("https://evil.example", "openai", || Ok(String::new()), |_| panic!("nothing to bind")), Ok(String::new()));
     }
 
     #[test]

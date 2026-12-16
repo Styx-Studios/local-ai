@@ -22,4 +22,11 @@ headers. Extracted from `localpdf-ai` (LocalPDF); suite apps wrap it with their 
   key to another host. Another path on the same origin is fine.
 - Keys saved before destinations were recorded, and keys copied from an old keychain service
   (`Connection::import_key`), have no destination. One is bound on first use only when the current
-  address is a built-in provider preset or this machine; anywhere else the user types the key again.
+  address is the preset of the connection's own provider, or this machine for a custom
+  (OpenAI-compatible) connection; anywhere else the user types the key again. An app that imports
+  keys does it once (a marker), never on every start: a key the user removed stays removed.
+- A keychain entry in a format this version does not know is refused (`KeyError::UnknownFormat`),
+  never sent as a key.
+- Downgrade: a build from before destinations reads the stored entry (a small JSON object) as the
+  key and sends it as the bearer token to the `base_url` in the connections file, where it fails;
+  typing the key again fixes it.
