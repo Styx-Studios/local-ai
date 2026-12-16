@@ -18,8 +18,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub mod destination;
 pub mod extract;
 pub mod lang;
+
+pub use destination::KeyError;
+use destination::{Release, Stored};
 
 /// How long a request may spend resolving DNS, and then connecting. A provider that is down or a
 /// name that does not resolve must fail fast, not leave a worker thread waiting.
@@ -236,7 +240,8 @@ impl Connection {
             .map_err(|e| e.to_string())
     }
 
-    /// Stores `key` in the OS keychain for this connection.
+    /// Stores `key` in the OS keychain for this connection, bound to the origin of its current
+    /// address (see [`destination`]): the key will only ever be sent to that scheme, host and port.
     ///
     /// A blank `key` (empty or only whitespace) writes nothing. The connections form never shows
     /// the saved key back, so saving the form again without retyping it hands over an empty field,
@@ -245,10 +250,12 @@ impl Connection {
     /// rewriting ([`Connection::save_all`]):
     ///
     /// - same provider and same base URL (compared after trimming spaces and a trailing `/`): the
-    ///   stored key stays;
+    ///   stored key stays, still bound to the destination it was typed for;
     /// - another provider or another base URL, or no connection saved with this id: the stored key
     ///   is removed, so a key saved for one destination is never sent to another;
     /// - the connections file can't be read: nothing is removed and the error comes back.
+    ///
+    /// A key for an address that is not a plain `http://` or `https://` one is not saved.
     ///
     /// To remove the key outright, call [`Connection::clear_key`].
     pub fn set_key(&self, app: &App, key: &str) -> Result<(), String> {
@@ -256,25 +263,52 @@ impl Connection {
             self,
             key,
             || Self::load_all(app),
-            |key| {
+            |sealed| {
                 self.keyring_entry(app)?
-                    .set_password(key)
+                    .set_password(sealed)
                     .map_err(|e| e.to_string())
             },
             || self.clear_key(app),
         )
     }
 
-    pub fn key(&self, app: &App) -> Result<String, String> {
-        match self.keyring_entry(app)?.get_password() {
-            Ok(k) => Ok(k),
-            Err(keyring::Error::NoEntry) => Ok(String::new()),
-            Err(e) => Err(e.to_string()),
-        }
+    /// The key to send to this connection's current address; empty when none is stored.
+    ///
+    /// A key saved for another origin is refused ([`KeyError::SavedForAnotherAddress`]), and so is
+    /// a key saved before destinations were recorded unless the address is a built-in provider or
+    /// this machine ([`KeyError::SavedBeforeDestinations`]); in that case the key is bound to the
+    /// address here, once. See [`destination`].
+    pub fn key(&self, app: &App) -> Result<String, KeyError> {
+        let entry = self.keyring_entry(app).map_err(KeyError::Keychain)?;
+        release_key(
+            &self.effective_base(),
+            || read_entry(&entry),
+            |sealed| entry.set_password(sealed).map_err(|e| e.to_string()),
+        )
     }
 
+    /// The key as stored, without checking where it may go. Only for copying a key between
+    /// keychain services ([`Connection::import_key`]); a key read here must never be sent.
+    pub fn stored_key(&self, app: &App) -> Result<String, String> {
+        let entry = self.keyring_entry(app)?;
+        read_entry(&entry).map(|raw| Stored::open(&raw).key().to_owned())
+    }
+
+    /// Stores a key that the user did not type for this connection now (a key copied from the
+    /// keychain service of the app's old name), without a destination: [`Connection::key`] then
+    /// releases it only under the rule for keys saved before destinations were recorded, so a
+    /// connections file edited by hand never decides where an imported key goes. A blank key
+    /// writes nothing.
+    pub fn import_key(&self, app: &App, key: &str) -> Result<(), String> {
+        if key.trim().is_empty() {
+            return Ok(());
+        }
+        self.keyring_entry(app)?.set_password(key).map_err(|e| e.to_string())
+    }
+
+    /// Whether a key is stored for this connection, wherever it may go.
     pub fn has_key(&self, app: &App) -> bool {
-        self.key(app).map(|k| !k.is_empty()).unwrap_or(false)
+        self.stored_key(app).map(|k| !k.is_empty()).unwrap_or(false)
     }
 
     pub fn clear_key(&self, app: &App) -> Result<(), String> {
@@ -322,6 +356,7 @@ fn blank_key_action(saved: Option<&Connection>, new: &Connection) -> BlankKey {
 
 /// What [`Connection::set_key`] does with the key the user typed for `new`, with the connections
 /// file and the keychain behind closures (so the rule can be tested without touching either).
+/// `write` receives the keychain text: the key sealed with the origin of `new`'s address.
 fn store_typed_key(
     new: &Connection,
     key: &str,
@@ -330,12 +365,43 @@ fn store_typed_key(
     clear: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if !key.trim().is_empty() {
-        return write(key);
+        let base = new.effective_base();
+        let Some(origin) = destination::origin(&base) else {
+            return Err(format!("the key wasn't saved: \"{base}\" isn't an http:// or https:// address"));
+        };
+        return write(&destination::seal(&origin, key)?);
     }
     let all = load_saved()?;
     match blank_key_action(all.iter().find(|saved| saved.id == new.id), new) {
         BlankKey::Keep => Ok(()),
         BlankKey::Clear => clear(),
+    }
+}
+
+/// The keychain entry's text; empty when there is none.
+fn read_entry(entry: &keyring::Entry) -> Result<String, String> {
+    match entry.get_password() {
+        Ok(raw) => Ok(raw),
+        Err(keyring::Error::NoEntry) => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// What [`Connection::key`] hands out for a connection at `address`, with the keychain behind
+/// closures (so the rule can be tested without touching it): the stored key if it may go there,
+/// binding an old unbound key first when the address vouches for it.
+fn release_key(
+    address: &str,
+    read: impl FnOnce() -> Result<String, String>,
+    write: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, KeyError> {
+    let raw = read().map_err(KeyError::Keychain)?;
+    match destination::release(&raw, address)? {
+        Release::Send(key) => Ok(key),
+        Release::Bind { key, sealed } => {
+            write(&sealed).map_err(KeyError::Keychain)?;
+            Ok(key)
+        }
     }
 }
 
@@ -887,15 +953,95 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_key_is_stored() {
+    fn a_typed_key_is_stored_with_its_destination() {
         let openai = conn("openai", "https://api.openai.com/v1");
         let (result, effect) = store(&openai, "sk-new", Err("not read".into()));
         assert_eq!(result, Ok(()));
         let written = Effect {
-            written: Some("sk-new".into()),
+            written: Some(destination::seal("https://api.openai.com", "sk-new").expect("sealed")),
             cleared: false,
         };
         assert_eq!(effect, written);
+    }
+
+    /// A key is only stored for an address it can be bound to.
+    #[test]
+    fn a_typed_key_for_no_address_is_not_stored() {
+        for base in ["https://api.openai.com@evil.example/v1", "ftp://example.com"] {
+            let (result, effect) = store(&conn("custom", base), "sk-new", Ok(Vec::new()));
+            assert!(result.is_err_and(|e| e.contains("isn't an http:// or https:// address")), "{base}");
+            assert_eq!(effect, Effect::default());
+        }
+        // a custom connection with no base has no preset to fall back on
+        let (result, _) = store(&conn("custom", ""), "sk-new", Ok(Vec::new()));
+        assert!(result.is_err());
+    }
+
+    /// Saves `key` for `saved` through the form path, then reads it for a request to `address`.
+    fn saved_then_sent(saved: &Connection, key: &str, address: &str) -> Result<String, KeyError> {
+        let (result, effect) = store(saved, key, Ok(Vec::new()));
+        assert_eq!(result, Ok(()));
+        let raw = effect.written.expect("the key was written");
+        release_key(address, || Ok(raw), |_| panic!("a bound key is never rewritten"))
+    }
+
+    /// The connections file holds no secret and can be edited by hand: a key typed for one host
+    /// never goes to the host the file was changed to.
+    #[test]
+    fn an_address_changed_by_hand_gets_no_key() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        let error = saved_then_sent(&openai, "sk-1", "https://evil.example/v1").expect_err("refused");
+        assert_eq!(
+            error,
+            KeyError::SavedForAnotherAddress { saved: "https://api.openai.com".into(), current: "https://evil.example".into() }
+        );
+        // what reaches the caller of `chat` is the message that says what to do
+        let message: String = error.into();
+        assert!(message.contains("Type the key again"), "{message}");
+    }
+
+    #[test]
+    fn the_same_origin_with_another_path_gets_the_key() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        assert_eq!(saved_then_sent(&openai, "sk-1", "https://api.openai.com/v2/"), Ok("sk-1".into()));
+        assert_eq!(saved_then_sent(&openai, "sk-1", "https://API.openai.com:443/v1"), Ok("sk-1".into()));
+    }
+
+    /// A key saved before destinations were recorded is bound, once, to a preset or local address.
+    #[test]
+    fn an_old_key_is_bound_to_a_preset_address_on_first_use() {
+        let mut written = None;
+        let key = release_key("https://openrouter.ai/api/v1", || Ok("sk-old".into()), |sealed| {
+            written = Some(sealed.to_owned());
+            Ok(())
+        });
+        assert_eq!(key, Ok("sk-old".into()));
+        assert_eq!(written, Some(destination::seal("https://openrouter.ai", "sk-old").expect("sealed")));
+        // and from then on it is an ordinary bound key
+        let raw = written.unwrap_or_default();
+        let moved = release_key("https://evil.example/v1", || Ok(raw), |_| panic!("not rewritten"));
+        assert!(matches!(moved, Err(KeyError::SavedForAnotherAddress { .. })));
+    }
+
+    /// An old key and an address nothing vouches for (the file may have been edited before the
+    /// rule existed): the key stays where it is, unbound, and must be typed again.
+    #[test]
+    fn an_old_key_on_an_unknown_address_is_refused_and_left_unbound() {
+        let key = release_key("https://evil.example/v1", || Ok("sk-old".into()), |_| panic!("not bound"));
+        assert_eq!(key, Err(KeyError::SavedBeforeDestinations { current: "https://evil.example".into() }));
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_bind_an_old_key_is_an_error() {
+        let key = release_key("https://api.openai.com/v1", || Ok("sk-old".into()), |_| Err("locked".into()));
+        assert_eq!(key, Err(KeyError::Keychain("locked".into())));
+        let unreadable = release_key("https://api.openai.com/v1", || Err("no keychain".into()), |_| Ok(()));
+        assert_eq!(unreadable, Err(KeyError::Keychain("no keychain".into())));
+    }
+
+    #[test]
+    fn no_stored_key_releases_an_empty_one_anywhere() {
+        assert_eq!(release_key("https://evil.example", || Ok(String::new()), |_| panic!("nothing to bind")), Ok(String::new()));
     }
 
     #[test]
