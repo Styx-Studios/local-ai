@@ -288,6 +288,24 @@ impl Connection {
         )
     }
 
+    /// The key a "fetch models" request from the connections form carries, for this connection as
+    /// the form has it now (a draft, not saved yet). Nothing is written to or removed from the
+    /// keychain: the form's Cancel must leave the saved key exactly as it was.
+    ///
+    /// - a key typed in the form: that key, for this request only;
+    /// - a blank field: the saved key under this connection's id, if it may go to the draft's
+    ///   address (the same rule as [`Connection::key`], without binding an old key); otherwise no
+    ///   key at all (a key saved for another address or another provider stays where it is).
+    ///
+    /// A keychain that can't be read, or an entry in an unknown format, is an error.
+    pub fn key_for_models(&self, app: &App, typed: &str) -> Result<String, KeyError> {
+        if !typed.trim().is_empty() {
+            return Ok(typed.to_owned());
+        }
+        let entry = self.keyring_entry(app).map_err(KeyError::Keychain)?;
+        saved_key_for_models(&self.effective_base(), &self.provider, || read_entry(&entry))
+    }
+
     /// The key as stored, without checking where it may go; empty when none is stored, an error
     /// when the keychain can't be read or the entry is in an unknown format.
     ///
@@ -420,6 +438,17 @@ fn release_key(
             write(&sealed).map_err(KeyError::Keychain)?;
             Ok(key)
         }
+    }
+}
+
+/// The saved key a models request for a draft at `address` may carry ([`Connection::key_for_models`]),
+/// with the keychain read behind a closure. There is no way to write here: an old key the address
+/// vouches for is used without being bound, and a key for another address is simply not used.
+fn saved_key_for_models(address: &str, provider: &str, read: impl FnOnce() -> Result<String, String>) -> Result<String, KeyError> {
+    match release_key(address, provider, read, |_| Ok(())) {
+        Ok(key) => Ok(key),
+        Err(KeyError::SavedForAnotherAddress { .. } | KeyError::SavedBeforeDestinations { .. }) => Ok(String::new()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1092,6 +1121,34 @@ mod tests {
         let sealed = destination::seal("https://api.openai.com", "sk-1").expect("sealed");
         assert_eq!(stored_text(&sealed), Ok("sk-1".into()));
         assert!(stored_text(r#"{"local_ai_key":2,"destination":"x","key":"sk-1"}"#).is_err());
+    }
+
+    /// "Fetch models" with a draft for another provider and a blank key field: the saved key is
+    /// neither sent there nor touched (the form may still be cancelled).
+    #[test]
+    fn fetching_models_for_another_destination_sends_no_key_and_keeps_the_saved_one() {
+        let saved = destination::seal("https://generativelanguage.googleapis.com", "gemini-key").expect("sealed");
+        let groq = conn("groq", "https://api.groq.com/openai/v1");
+        let key = saved_key_for_models(&groq.effective_base(), &groq.provider, || Ok(saved.clone()));
+        assert_eq!(key, Ok(String::new()));
+        // what the old form did, `set_key` with the blank field, removes the saved key
+        let (_, effect) = store(&groq, "", Ok(vec![conn("gemini", "")]));
+        assert!(effect.cleared, "the bug this replaces");
+    }
+
+    #[test]
+    fn fetching_models_for_the_same_destination_uses_the_saved_key() {
+        let saved = destination::seal("https://generativelanguage.googleapis.com", "gemini-key").expect("sealed");
+        let gemini = conn("gemini", "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(saved_key_for_models(&gemini.effective_base(), &gemini.provider, || Ok(saved)), Ok("gemini-key".into()));
+        // an old key its own preset vouches for is used, not bound
+        assert_eq!(saved_key_for_models(&gemini.effective_base(), &gemini.provider, || Ok("old".into())), Ok("old".into()));
+    }
+
+    #[test]
+    fn fetching_models_reports_a_keychain_it_cannot_read() {
+        let key = saved_key_for_models("https://api.openai.com/v1", "openai", || Err("locked".into()));
+        assert_eq!(key, Err(KeyError::Keychain("locked".into())));
     }
 
     #[test]

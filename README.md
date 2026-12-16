@@ -25,6 +25,9 @@ headers. Extracted from `localpdf-ai` (LocalPDF); suite apps wrap it with their 
   address is the preset of the connection's own provider, or this machine for a custom
   (OpenAI-compatible) connection; anywhere else the user types the key again. An app that imports
   keys does it once (a marker), never on every start: a key the user removed stays removed.
+- "Fetch models" in the connections form never writes or removes a key
+  (`Connection::key_for_models`): it uses the typed key for that request only, or, with a blank
+  field, the saved key when it may go to the form's address, and otherwise no key.
 - A keychain entry in a format this version does not know is refused (`KeyError::UnknownFormat`),
   never sent as a key.
 - Downgrade: a build from before destinations reads the stored entry (a small JSON object) as the
