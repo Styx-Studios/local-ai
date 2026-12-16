@@ -33,3 +33,11 @@ headers. Extracted from `localpdf-ai` (LocalPDF); suite apps wrap it with their 
 - Downgrade: a build from before destinations reads the stored entry (a small JSON object) as the
   key and sends it as the bearer token to the `base_url` in the connections file, where it fails;
   typing the key again fixes it.
+
+## Tests against a real build
+
+Set `LOCAL_AI_TEST_DIR` to a folder (non-empty) and every app built on this crate reads and writes
+`ai-connections.json` there instead of `<data dir>/<app id>/`, and keeps keys in plain text in
+`keys.json` in the same folder: the OS keychain is never opened, so the user's real connections and
+keys are neither read nor changed (key migrations from an old keychain service included). Unset,
+nothing changes. For tests only.

@@ -21,6 +21,7 @@ use std::time::Duration;
 pub mod destination;
 pub mod extract;
 pub mod lang;
+pub mod store;
 
 pub use destination::KeyError;
 use destination::{Release, Stored};
@@ -196,9 +197,10 @@ pub enum Msg {
 }
 
 impl Connection {
-    /// Where the connections file lives: `<data dir>/<app id>/ai-connections.json`.
+    /// Where the connections file lives: `<data dir>/<app id>/ai-connections.json`, or
+    /// `ai-connections.json` in the test folder when [`store::TEST_DIR_VAR`] names one.
     pub fn store_path(app: &App) -> Option<PathBuf> {
-        dirs::data_dir().map(|d| d.join(app.id).join("ai-connections.json"))
+        store::connections_path(store::test_dir().as_deref(), app.id)
     }
 
     /// Load every saved connection. A missing file is no connections, not an error; a broken
@@ -234,10 +236,10 @@ impl Connection {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
-    /// The keychain entry for this connection's key. The service name groups them under the app.
-    fn keyring_entry(&self, app: &App) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(app.id, &format!("ai-connection-{}", self.id))
-            .map_err(|e| e.to_string())
+    /// Where this connection's key lives: the OS keychain entry (the service name groups them
+    /// under the app), or its line in the test folder's `keys.json` ([`store`]).
+    fn vault(&self, app: &App) -> Result<store::Vault, String> {
+        store::Vault::open(store::test_dir().as_deref(), app.id, &format!("ai-connection-{}", self.id))
     }
 
     /// Stores `key` in the OS keychain for this connection, bound to the origin of its current
@@ -264,9 +266,7 @@ impl Connection {
             key,
             || Self::load_all(app),
             |sealed| {
-                self.keyring_entry(app)?
-                    .set_password(sealed)
-                    .map_err(|e| e.to_string())
+                self.vault(app)?.write(sealed)
             },
             || self.clear_key(app),
         )
@@ -279,12 +279,12 @@ impl Connection {
     /// this machine ([`KeyError::SavedBeforeDestinations`]); in that case the key is bound to the
     /// address here, once. See [`destination`].
     pub fn key(&self, app: &App) -> Result<String, KeyError> {
-        let entry = self.keyring_entry(app).map_err(KeyError::Keychain)?;
+        let vault = self.vault(app).map_err(KeyError::Keychain)?;
         release_key(
             &self.effective_base(),
             &self.provider,
-            || read_entry(&entry),
-            |sealed| entry.set_password(sealed).map_err(|e| e.to_string()),
+            || vault.read(),
+            |sealed| vault.write(sealed),
         )
     }
 
@@ -302,8 +302,8 @@ impl Connection {
         if !typed.trim().is_empty() {
             return Ok(typed.to_owned());
         }
-        let entry = self.keyring_entry(app).map_err(KeyError::Keychain)?;
-        saved_key_for_models(&self.effective_base(), &self.provider, || read_entry(&entry))
+        let vault = self.vault(app).map_err(KeyError::Keychain)?;
+        saved_key_for_models(&self.effective_base(), &self.provider, || vault.read())
     }
 
     /// The key as stored, without checking where it may go; empty when none is stored, an error
@@ -314,8 +314,7 @@ impl Connection {
     /// be sent. Requests go through [`Connection::key`].
     #[doc(hidden)]
     pub fn stored_key(&self, app: &App) -> Result<String, String> {
-        let entry = self.keyring_entry(app)?;
-        read_entry(&entry).and_then(|raw| stored_text(&raw))
+        self.vault(app)?.read().and_then(|raw| stored_text(&raw))
     }
 
     /// Stores a key that the user did not type for this connection now (a key copied from the
@@ -325,7 +324,7 @@ impl Connection {
     /// writes nothing.
     pub fn import_key(&self, app: &App, key: &str) -> Result<(), String> {
         match import_text(key) {
-            Some(key) => self.keyring_entry(app)?.set_password(key).map_err(|e| e.to_string()),
+            Some(key) => self.vault(app)?.write(key),
             None => Ok(()),
         }
     }
@@ -336,11 +335,7 @@ impl Connection {
     }
 
     pub fn clear_key(&self, app: &App) -> Result<(), String> {
-        match self.keyring_entry(app)?.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+        self.vault(app)?.delete()
     }
 
     fn effective_base(&self) -> String {
@@ -411,15 +406,6 @@ fn stored_text(raw: &str) -> Result<String, String> {
 /// destination; nothing for a blank key.
 fn import_text(key: &str) -> Option<&str> {
     (!key.trim().is_empty()).then_some(key)
-}
-
-/// The keychain entry's text; empty when there is none.
-fn read_entry(entry: &keyring::Entry) -> Result<String, String> {
-    match entry.get_password() {
-        Ok(raw) => Ok(raw),
-        Err(keyring::Error::NoEntry) => Ok(String::new()),
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 /// What [`Connection::key`] hands out for a connection at `address`, with the keychain behind
@@ -1149,6 +1135,61 @@ mod tests {
     fn fetching_models_reports_a_keychain_it_cannot_read() {
         let key = saved_key_for_models("https://api.openai.com/v1", "openai", || Err("locked".into()));
         assert_eq!(key, Err(KeyError::Keychain("locked".into())));
+    }
+
+    const STORE_TEST_APP: App = App { id: "LocalAiStoreTest", url: "https://example.invalid" };
+    const STORE_TEST_OLD_APP: App = App { id: "LocalAiStoreTestOld", url: "https://example.invalid" };
+
+    /// The whole public path (save, set_key, key, key_for_models, import_key, clear_key) with
+    /// [`store::TEST_DIR_VAR`] set. Only the next test runs it, in a child process with the variable
+    /// set to a temporary folder: a plain test run returns at once, so it never touches the user's
+    /// setup.
+    #[test]
+    fn child_process_with_a_test_folder() {
+        let Some(dir) = store::test_dir() else { return };
+        assert!(dir.starts_with(std::env::temp_dir()), "only ever a temporary folder: {}", dir.display());
+        let openai = conn("openai", "https://api.openai.com/v1");
+        Connection::save_all(&STORE_TEST_APP, std::slice::from_ref(&openai)).expect("saved");
+        assert_eq!(Connection::load_all(&STORE_TEST_APP), Ok(vec![openai.clone()]));
+        openai.set_key(&STORE_TEST_APP, "sk-test").expect("key saved");
+        assert!(openai.has_key(&STORE_TEST_APP));
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok("sk-test".into()));
+        assert_eq!(openai.key_for_models(&STORE_TEST_APP, ""), Ok("sk-test".into()));
+        let moved = conn("openai", "https://evil.example/v1");
+        assert!(matches!(moved.key(&STORE_TEST_APP), Err(KeyError::SavedForAnotherAddress { .. })));
+        openai.import_key(&STORE_TEST_OLD_APP, "sk-old").expect("imported");
+        assert_eq!(openai.stored_key(&STORE_TEST_OLD_APP), Ok("sk-old".into()));
+        openai.clear_key(&STORE_TEST_APP).expect("cleared");
+        assert!(!openai.has_key(&STORE_TEST_APP));
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok(String::new()));
+    }
+
+    /// With the test folder variable set, the connections file and the keys stay in that folder:
+    /// nothing under the user's data dir, and no keychain (the keys are in its `keys.json`).
+    #[test]
+    fn a_test_folder_keeps_connections_and_keys_out_of_the_users_setup() {
+        if store::test_dir().is_some() {
+            return; // this is the child itself
+        }
+        let dir = std::env::temp_dir().join(format!("local-ai-test-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "tests::child_process_with_a_test_folder", "--test-threads=1"])
+            .env(store::TEST_DIR_VAR, &dir)
+            .output()
+            .expect("the child ran");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        let mut files: Vec<String> =
+            std::fs::read_dir(&dir).expect("dir").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        files.sort();
+        assert_eq!(files, ["ai-connections.json", "keys.json"]);
+        let keys = std::fs::read_to_string(dir.join("keys.json")).expect("keys");
+        assert!(keys.contains("LocalAiStoreTestOld/ai-connection-localtest") && !keys.contains("sk-test"), "{keys}");
+        let real = store::connections_path(None, STORE_TEST_APP.id).and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+        assert!(real.is_none_or(|real| !real.exists()), "nothing under the user's data dir");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
