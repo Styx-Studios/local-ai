@@ -36,8 +36,8 @@ headers. Extracted from `localpdf-ai` (LocalPDF); suite apps wrap it with their 
 
 ## Tests against a real build
 
-Set `LOCAL_AI_TEST_DIR` to a folder (non-empty) and every app built on this crate reads and writes
+Set `LOCAL_AI_TEST_DIR` to an absolute folder path (a relative one is ignored, with a warning) and every app built on this crate reads and writes
 `ai-connections.json` there instead of `<data dir>/<app id>/`, and keeps keys in plain text in
 `keys.json` in the same folder: the OS keychain is never opened, so the user's real connections and
 keys are neither read nor changed (key migrations from an old keychain service included). Unset,
-nothing changes. For tests only.
+nothing changes. For tests only; an active test folder is logged once as a warning.

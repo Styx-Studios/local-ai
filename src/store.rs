@@ -15,9 +15,30 @@ pub const TEST_DIR_VAR: &str = "LOCAL_AI_TEST_DIR";
 const CONNECTIONS_FILE: &str = "ai-connections.json";
 const KEYS_FILE: &str = "keys.json";
 
-/// The test folder, when [`TEST_DIR_VAR`] names one.
+/// The test folder, when [`TEST_DIR_VAR`] names one by an absolute path. A relative path is
+/// ignored (it would depend on the working directory), with a warning in the log; an active test
+/// folder is logged once too, since the keys are written there in plain text.
 pub fn test_dir() -> Option<PathBuf> {
-    std::env::var_os(TEST_DIR_VAR).filter(|value| !value.is_empty()).map(PathBuf::from)
+    let resolved = resolve_test_dir(std::env::var_os(TEST_DIR_VAR));
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| match &resolved {
+        Ok(Some(dir)) => {
+            log::warn!("{TEST_DIR_VAR} is set: AI connections and keys go to {} (keys in plain text, for tests only)", dir.display());
+        }
+        Ok(None) => {}
+        Err(relative) => log::warn!("{TEST_DIR_VAR} is ignored: {} is not an absolute path", relative.display()),
+    });
+    resolved.ok().flatten()
+}
+
+/// [`test_dir`] for a given value of the variable: unset or empty is none, an absolute path is the
+/// folder, a relative one is an error (ignored by the caller).
+fn resolve_test_dir(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>, PathBuf> {
+    match value.filter(|value| !value.is_empty()).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => Ok(Some(dir)),
+        Some(relative) => Err(relative),
+        None => Ok(None),
+    }
 }
 
 /// Where `app_id`'s connections file lives, for the given test folder.
@@ -115,6 +136,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn only_an_absolute_test_folder_counts() {
+        let absolute = std::env::temp_dir().join("local-ai-test");
+        assert_eq!(resolve_test_dir(Some(absolute.clone().into_os_string())), Ok(Some(absolute)));
+        assert_eq!(resolve_test_dir(Some("relative/dir".into())), Err(PathBuf::from("relative/dir")));
+        assert_eq!(resolve_test_dir(Some(".".into())), Err(PathBuf::from(".")));
+        assert_eq!(resolve_test_dir(Some("".into())), Ok(None));
+        assert_eq!(resolve_test_dir(None), Ok(None));
     }
 
     #[test]

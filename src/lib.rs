@@ -1157,6 +1157,15 @@ mod tests {
         assert_eq!(openai.key_for_models(&STORE_TEST_APP, ""), Ok("sk-test".into()));
         let moved = conn("openai", "https://evil.example/v1");
         assert!(matches!(moved.key(&STORE_TEST_APP), Err(KeyError::SavedForAnotherAddress { .. })));
+        // The incident: "Fetch models" with a draft for another provider and a blank key field
+        // must leave the saved key exactly as it was (byte for byte), not remove it.
+        let keys = dir.join("keys.json");
+        let before = std::fs::read(&keys).expect("keys.json");
+        let groq_draft = conn("groq", "https://api.groq.com/openai/v1");
+        assert_eq!(groq_draft.key_for_models(&STORE_TEST_APP, ""), Ok(String::new()), "no key for another destination");
+        assert_eq!(groq_draft.key_for_models(&STORE_TEST_APP, "  "), Ok(String::new()));
+        assert_eq!(std::fs::read(&keys).expect("keys.json"), before, "the saved key is untouched");
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok("sk-test".into()));
         openai.import_key(&STORE_TEST_OLD_APP, "sk-old").expect("imported");
         assert_eq!(openai.stored_key(&STORE_TEST_OLD_APP), Ok("sk-old".into()));
         openai.clear_key(&STORE_TEST_APP).expect("cleared");
