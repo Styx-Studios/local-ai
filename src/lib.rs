@@ -18,8 +18,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub mod destination;
 pub mod extract;
 pub mod lang;
+pub mod store;
+
+pub use destination::KeyError;
+use destination::{Release, Stored};
 
 /// How long a request may spend resolving DNS, and then connecting. A provider that is down or a
 /// name that does not resolve must fail fast, not leave a worker thread waiting.
@@ -192,9 +197,10 @@ pub enum Msg {
 }
 
 impl Connection {
-    /// Where the connections file lives: `<data dir>/<app id>/ai-connections.json`.
+    /// Where the connections file lives: `<data dir>/<app id>/ai-connections.json`, or
+    /// `ai-connections.json` in the test folder when [`store::TEST_DIR_VAR`] names one.
     pub fn store_path(app: &App) -> Option<PathBuf> {
-        dirs::data_dir().map(|d| d.join(app.id).join("ai-connections.json"))
+        store::connections_path(store::test_dir().as_deref(), app.id)
     }
 
     /// Load every saved connection. A missing file is no connections, not an error; a broken
@@ -230,13 +236,14 @@ impl Connection {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
-    /// The keychain entry for this connection's key. The service name groups them under the app.
-    fn keyring_entry(&self, app: &App) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(app.id, &format!("ai-connection-{}", self.id))
-            .map_err(|e| e.to_string())
+    /// Where this connection's key lives: the OS keychain entry (the service name groups them
+    /// under the app), or its line in the test folder's `keys.json` ([`store`]).
+    fn vault(&self, app: &App) -> Result<store::Vault, String> {
+        store::Vault::open(store::test_dir().as_deref(), app.id, &format!("ai-connection-{}", self.id))
     }
 
-    /// Stores `key` in the OS keychain for this connection.
+    /// Stores `key` in the OS keychain for this connection, bound to the origin of its current
+    /// address (see [`destination`]): the key will only ever be sent to that scheme, host and port.
     ///
     /// A blank `key` (empty or only whitespace) writes nothing. The connections form never shows
     /// the saved key back, so saving the form again without retyping it hands over an empty field,
@@ -245,10 +252,12 @@ impl Connection {
     /// rewriting ([`Connection::save_all`]):
     ///
     /// - same provider and same base URL (compared after trimming spaces and a trailing `/`): the
-    ///   stored key stays;
+    ///   stored key stays, still bound to the destination it was typed for;
     /// - another provider or another base URL, or no connection saved with this id: the stored key
     ///   is removed, so a key saved for one destination is never sent to another;
     /// - the connections file can't be read: nothing is removed and the error comes back.
+    ///
+    /// A key for an address that is not a plain `http://` or `https://` one is not saved.
     ///
     /// To remove the key outright, call [`Connection::clear_key`].
     pub fn set_key(&self, app: &App, key: &str) -> Result<(), String> {
@@ -256,33 +265,77 @@ impl Connection {
             self,
             key,
             || Self::load_all(app),
-            |key| {
-                self.keyring_entry(app)?
-                    .set_password(key)
-                    .map_err(|e| e.to_string())
+            |sealed| {
+                self.vault(app)?.write(sealed)
             },
             || self.clear_key(app),
         )
     }
 
-    pub fn key(&self, app: &App) -> Result<String, String> {
-        match self.keyring_entry(app)?.get_password() {
-            Ok(k) => Ok(k),
-            Err(keyring::Error::NoEntry) => Ok(String::new()),
-            Err(e) => Err(e.to_string()),
+    /// The key to send to this connection's current address; empty when none is stored.
+    ///
+    /// A key saved for another origin is refused ([`KeyError::SavedForAnotherAddress`]), and so is
+    /// a key saved before destinations were recorded unless the address is a built-in provider or
+    /// this machine ([`KeyError::SavedBeforeDestinations`]); in that case the key is bound to the
+    /// address here, once. See [`destination`].
+    pub fn key(&self, app: &App) -> Result<String, KeyError> {
+        let vault = self.vault(app).map_err(KeyError::Keychain)?;
+        release_key(
+            &self.effective_base(),
+            &self.provider,
+            || vault.read(),
+            |sealed| vault.write(sealed),
+        )
+    }
+
+    /// The key a "fetch models" request from the connections form carries, for this connection as
+    /// the form has it now (a draft, not saved yet). Nothing is written to or removed from the
+    /// keychain: the form's Cancel must leave the saved key exactly as it was.
+    ///
+    /// - a key typed in the form: that key, for this request only;
+    /// - a blank field: the saved key under this connection's id, if it may go to the draft's
+    ///   address (the same rule as [`Connection::key`], without binding an old key); otherwise no
+    ///   key at all (a key saved for another address or another provider stays where it is).
+    ///
+    /// A keychain that can't be read, or an entry in an unknown format, is an error.
+    pub fn key_for_models(&self, app: &App, typed: &str) -> Result<String, KeyError> {
+        if !typed.trim().is_empty() {
+            return Ok(typed.to_owned());
+        }
+        let vault = self.vault(app).map_err(KeyError::Keychain)?;
+        saved_key_for_models(&self.effective_base(), &self.provider, || vault.read())
+    }
+
+    /// The key as stored, without checking where it may go; empty when none is stored, an error
+    /// when the keychain can't be read or the entry is in an unknown format.
+    ///
+    /// Only for the migrations that copy a key from an app's old keychain service into the current
+    /// one ([`Connection::import_key`]) and for [`Connection::has_key`]: a key read here must never
+    /// be sent. Requests go through [`Connection::key`].
+    #[doc(hidden)]
+    pub fn stored_key(&self, app: &App) -> Result<String, String> {
+        self.vault(app)?.read().and_then(|raw| stored_text(&raw))
+    }
+
+    /// Stores a key that the user did not type for this connection now (a key copied from the
+    /// keychain service of the app's old name), without a destination: [`Connection::key`] then
+    /// releases it only under the rule for keys saved before destinations were recorded, so a
+    /// connections file edited by hand never decides where an imported key goes. A blank key
+    /// writes nothing.
+    pub fn import_key(&self, app: &App, key: &str) -> Result<(), String> {
+        match import_text(key) {
+            Some(key) => self.vault(app)?.write(key),
+            None => Ok(()),
         }
     }
 
+    /// Whether a key is stored for this connection, wherever it may go.
     pub fn has_key(&self, app: &App) -> bool {
-        self.key(app).map(|k| !k.is_empty()).unwrap_or(false)
+        self.stored_key(app).map(|k| !k.is_empty()).unwrap_or(false)
     }
 
     pub fn clear_key(&self, app: &App) -> Result<(), String> {
-        match self.keyring_entry(app)?.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+        self.vault(app)?.delete()
     }
 
     fn effective_base(&self) -> String {
@@ -322,6 +375,7 @@ fn blank_key_action(saved: Option<&Connection>, new: &Connection) -> BlankKey {
 
 /// What [`Connection::set_key`] does with the key the user typed for `new`, with the connections
 /// file and the keychain behind closures (so the rule can be tested without touching either).
+/// `write` receives the keychain text: the key sealed with the origin of `new`'s address.
 fn store_typed_key(
     new: &Connection,
     key: &str,
@@ -330,12 +384,57 @@ fn store_typed_key(
     clear: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if !key.trim().is_empty() {
-        return write(key);
+        let base = new.effective_base();
+        let Some(origin) = destination::origin(&base) else {
+            return Err(format!("the key wasn't saved: \"{base}\" isn't an http:// or https:// address"));
+        };
+        return write(&destination::seal(&origin, key)?);
     }
     let all = load_saved()?;
     match blank_key_action(all.iter().find(|saved| saved.id == new.id), new) {
         BlankKey::Keep => Ok(()),
         BlankKey::Clear => clear(),
+    }
+}
+
+/// The key inside the keychain text `raw`, wherever it may go ([`Connection::stored_key`]).
+fn stored_text(raw: &str) -> Result<String, String> {
+    Stored::open(raw).map(|stored| stored.key().to_owned()).map_err(|e| e.to_string())
+}
+
+/// The keychain text [`Connection::import_key`] writes for `key`: the key alone, with no
+/// destination; nothing for a blank key.
+fn import_text(key: &str) -> Option<&str> {
+    (!key.trim().is_empty()).then_some(key)
+}
+
+/// What [`Connection::key`] hands out for a connection at `address`, with the keychain behind
+/// closures (so the rule can be tested without touching it): the stored key if it may go there,
+/// binding an old unbound key first when the address vouches for it.
+fn release_key(
+    address: &str,
+    provider: &str,
+    read: impl FnOnce() -> Result<String, String>,
+    write: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, KeyError> {
+    let raw = read().map_err(KeyError::Keychain)?;
+    match destination::release(&raw, address, provider)? {
+        Release::Send(key) => Ok(key),
+        Release::Bind { key, sealed } => {
+            write(&sealed).map_err(KeyError::Keychain)?;
+            Ok(key)
+        }
+    }
+}
+
+/// The saved key a models request for a draft at `address` may carry ([`Connection::key_for_models`]),
+/// with the keychain read behind a closure. There is no way to write here: an old key the address
+/// vouches for is used without being bound, and a key for another address is simply not used.
+fn saved_key_for_models(address: &str, provider: &str, read: impl FnOnce() -> Result<String, String>) -> Result<String, KeyError> {
+    match release_key(address, provider, read, |_| Ok(())) {
+        Ok(key) => Ok(key),
+        Err(KeyError::SavedForAnotherAddress { .. } | KeyError::SavedBeforeDestinations { .. }) => Ok(String::new()),
+        Err(error) => Err(error),
     }
 }
 
@@ -887,15 +986,224 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_key_is_stored() {
+    fn a_typed_key_is_stored_with_its_destination() {
         let openai = conn("openai", "https://api.openai.com/v1");
         let (result, effect) = store(&openai, "sk-new", Err("not read".into()));
         assert_eq!(result, Ok(()));
         let written = Effect {
-            written: Some("sk-new".into()),
+            written: Some(destination::seal("https://api.openai.com", "sk-new").expect("sealed")),
             cleared: false,
         };
         assert_eq!(effect, written);
+    }
+
+    /// A key is only stored for an address it can be bound to.
+    #[test]
+    fn a_typed_key_for_no_address_is_not_stored() {
+        for base in ["https://api.openai.com@evil.example/v1", "ftp://example.com"] {
+            let (result, effect) = store(&conn("custom", base), "sk-new", Ok(Vec::new()));
+            assert!(result.is_err_and(|e| e.contains("isn't an http:// or https:// address")), "{base}");
+            assert_eq!(effect, Effect::default());
+        }
+        // a custom connection with no base has no preset to fall back on
+        let (result, _) = store(&conn("custom", ""), "sk-new", Ok(Vec::new()));
+        assert!(result.is_err());
+    }
+
+    /// Saves `key` for `saved` through the form path, then reads it for a request to `address`.
+    fn saved_then_sent(saved: &Connection, key: &str, address: &str) -> Result<String, KeyError> {
+        let (result, effect) = store(saved, key, Ok(Vec::new()));
+        assert_eq!(result, Ok(()));
+        let raw = effect.written.expect("the key was written");
+        release_key(address, &saved.provider, || Ok(raw), |_| panic!("a bound key is never rewritten"))
+    }
+
+    /// The connections file holds no secret and can be edited by hand: a key typed for one host
+    /// never goes to the host the file was changed to.
+    #[test]
+    fn an_address_changed_by_hand_gets_no_key() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        let error = saved_then_sent(&openai, "sk-1", "https://evil.example/v1").expect_err("refused");
+        assert_eq!(
+            error,
+            KeyError::SavedForAnotherAddress { saved: "https://api.openai.com".into(), current: "https://evil.example".into() }
+        );
+        // what reaches the caller of `chat` is the message that says what to do
+        let message: String = error.into();
+        assert!(message.contains("Type the key again"), "{message}");
+    }
+
+    #[test]
+    fn the_same_origin_with_another_path_gets_the_key() {
+        let openai = conn("openai", "https://api.openai.com/v1");
+        assert_eq!(saved_then_sent(&openai, "sk-1", "https://api.openai.com/v2/"), Ok("sk-1".into()));
+        assert_eq!(saved_then_sent(&openai, "sk-1", "https://API.openai.com:443/v1"), Ok("sk-1".into()));
+    }
+
+    /// A key saved before destinations were recorded is bound, once, to a preset or local address.
+    #[test]
+    fn an_old_key_is_bound_to_a_preset_address_on_first_use() {
+        let mut written = None;
+        let key = release_key("https://openrouter.ai/api/v1", "openrouter", || Ok("sk-old".into()), |sealed| {
+            written = Some(sealed.to_owned());
+            Ok(())
+        });
+        assert_eq!(key, Ok("sk-old".into()));
+        assert_eq!(written, Some(destination::seal("https://openrouter.ai", "sk-old").expect("sealed")));
+        // and from then on it is an ordinary bound key
+        let raw = written.unwrap_or_default();
+        let moved = release_key("https://evil.example/v1", "openrouter", || Ok(raw), |_| panic!("not rewritten"));
+        assert!(matches!(moved, Err(KeyError::SavedForAnotherAddress { .. })));
+    }
+
+    /// An old key and an address nothing vouches for (the file may have been edited before the
+    /// rule existed): the key stays where it is, unbound, and must be typed again.
+    #[test]
+    fn an_old_key_on_an_unknown_address_is_refused_and_left_unbound() {
+        let key = release_key("https://evil.example/v1", "openai", || Ok("sk-old".into()), |_| panic!("not bound"));
+        assert_eq!(key, Err(KeyError::SavedBeforeDestinations { current: "https://evil.example".into() }));
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_bind_an_old_key_is_an_error() {
+        let key = release_key("https://api.openai.com/v1", "openai", || Ok("sk-old".into()), |_| Err("locked".into()));
+        assert_eq!(key, Err(KeyError::Keychain("locked".into())));
+        let unreadable = release_key("https://api.openai.com/v1", "openai", || Err("no keychain".into()), |_| Ok(()));
+        assert_eq!(unreadable, Err(KeyError::Keychain("no keychain".into())));
+    }
+
+    /// What `import_key` writes is read back by `stored_key` and `has_key` as the key, and by
+    /// `key` under the rule for keys with no destination.
+    #[test]
+    fn an_imported_key_has_no_destination() {
+        let raw = import_text("sk-old").expect("written").to_owned();
+        assert_eq!(stored_text(&raw), Ok("sk-old".into()));
+        assert!(stored_text(&raw).is_ok_and(|key| !key.is_empty()), "has_key");
+        let mut bound = None;
+        let sent = release_key("https://api.openai.com/v1", "openai", || Ok(raw.clone()), |sealed| {
+            bound = Some(sealed.to_owned());
+            Ok(())
+        });
+        assert_eq!(sent, Ok("sk-old".into()));
+        assert_eq!(bound, Some(destination::seal("https://api.openai.com", "sk-old").expect("sealed")));
+        // the address was edited to another provider's preset: the imported key stays home
+        let moved = release_key("https://api.groq.com/openai/v1", "openai", || Ok(raw), |_| panic!("not bound"));
+        assert!(matches!(moved, Err(KeyError::SavedBeforeDestinations { .. })));
+    }
+
+    #[test]
+    fn a_blank_key_is_not_imported() {
+        for blank in ["", "  ", "\n"] {
+            assert_eq!(import_text(blank), None, "{blank:?}");
+        }
+    }
+
+    /// `stored_key` (and `has_key`) see the key through the sealed format, and report a format they
+    /// don't know instead of handing the entry out as a key.
+    #[test]
+    fn the_stored_key_is_the_key_inside_the_entry() {
+        assert_eq!(stored_text(""), Ok(String::new()));
+        assert_eq!(stored_text("sk-plain"), Ok("sk-plain".into()));
+        let sealed = destination::seal("https://api.openai.com", "sk-1").expect("sealed");
+        assert_eq!(stored_text(&sealed), Ok("sk-1".into()));
+        assert!(stored_text(r#"{"local_ai_key":2,"destination":"x","key":"sk-1"}"#).is_err());
+    }
+
+    /// "Fetch models" with a draft for another provider and a blank key field: the saved key is
+    /// neither sent there nor touched (the form may still be cancelled).
+    #[test]
+    fn fetching_models_for_another_destination_sends_no_key_and_keeps_the_saved_one() {
+        let saved = destination::seal("https://generativelanguage.googleapis.com", "gemini-key").expect("sealed");
+        let groq = conn("groq", "https://api.groq.com/openai/v1");
+        let key = saved_key_for_models(&groq.effective_base(), &groq.provider, || Ok(saved.clone()));
+        assert_eq!(key, Ok(String::new()));
+        // what the old form did, `set_key` with the blank field, removes the saved key
+        let (_, effect) = store(&groq, "", Ok(vec![conn("gemini", "")]));
+        assert!(effect.cleared, "the bug this replaces");
+    }
+
+    #[test]
+    fn fetching_models_for_the_same_destination_uses_the_saved_key() {
+        let saved = destination::seal("https://generativelanguage.googleapis.com", "gemini-key").expect("sealed");
+        let gemini = conn("gemini", "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(saved_key_for_models(&gemini.effective_base(), &gemini.provider, || Ok(saved)), Ok("gemini-key".into()));
+        // an old key its own preset vouches for is used, not bound
+        assert_eq!(saved_key_for_models(&gemini.effective_base(), &gemini.provider, || Ok("old".into())), Ok("old".into()));
+    }
+
+    #[test]
+    fn fetching_models_reports_a_keychain_it_cannot_read() {
+        let key = saved_key_for_models("https://api.openai.com/v1", "openai", || Err("locked".into()));
+        assert_eq!(key, Err(KeyError::Keychain("locked".into())));
+    }
+
+    const STORE_TEST_APP: App = App { id: "LocalAiStoreTest", url: "https://example.invalid" };
+    const STORE_TEST_OLD_APP: App = App { id: "LocalAiStoreTestOld", url: "https://example.invalid" };
+
+    /// The whole public path (save, set_key, key, key_for_models, import_key, clear_key) with
+    /// [`store::TEST_DIR_VAR`] set. Only the next test runs it, in a child process with the variable
+    /// set to a temporary folder: a plain test run returns at once, so it never touches the user's
+    /// setup.
+    #[test]
+    fn child_process_with_a_test_folder() {
+        let Some(dir) = store::test_dir() else { return };
+        assert!(dir.starts_with(std::env::temp_dir()), "only ever a temporary folder: {}", dir.display());
+        let openai = conn("openai", "https://api.openai.com/v1");
+        Connection::save_all(&STORE_TEST_APP, std::slice::from_ref(&openai)).expect("saved");
+        assert_eq!(Connection::load_all(&STORE_TEST_APP), Ok(vec![openai.clone()]));
+        openai.set_key(&STORE_TEST_APP, "sk-test").expect("key saved");
+        assert!(openai.has_key(&STORE_TEST_APP));
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok("sk-test".into()));
+        assert_eq!(openai.key_for_models(&STORE_TEST_APP, ""), Ok("sk-test".into()));
+        let moved = conn("openai", "https://evil.example/v1");
+        assert!(matches!(moved.key(&STORE_TEST_APP), Err(KeyError::SavedForAnotherAddress { .. })));
+        // The incident: "Fetch models" with a draft for another provider and a blank key field
+        // must leave the saved key exactly as it was (byte for byte), not remove it.
+        let keys = dir.join("keys.json");
+        let before = std::fs::read(&keys).expect("keys.json");
+        let groq_draft = conn("groq", "https://api.groq.com/openai/v1");
+        assert_eq!(groq_draft.key_for_models(&STORE_TEST_APP, ""), Ok(String::new()), "no key for another destination");
+        assert_eq!(groq_draft.key_for_models(&STORE_TEST_APP, "  "), Ok(String::new()));
+        assert_eq!(std::fs::read(&keys).expect("keys.json"), before, "the saved key is untouched");
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok("sk-test".into()));
+        openai.import_key(&STORE_TEST_OLD_APP, "sk-old").expect("imported");
+        assert_eq!(openai.stored_key(&STORE_TEST_OLD_APP), Ok("sk-old".into()));
+        openai.clear_key(&STORE_TEST_APP).expect("cleared");
+        assert!(!openai.has_key(&STORE_TEST_APP));
+        assert_eq!(openai.key(&STORE_TEST_APP), Ok(String::new()));
+    }
+
+    /// With the test folder variable set, the connections file and the keys stay in that folder:
+    /// nothing under the user's data dir, and no keychain (the keys are in its `keys.json`).
+    #[test]
+    fn a_test_folder_keeps_connections_and_keys_out_of_the_users_setup() {
+        if store::test_dir().is_some() {
+            return; // this is the child itself
+        }
+        let dir = std::env::temp_dir().join(format!("local-ai-test-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "tests::child_process_with_a_test_folder", "--test-threads=1"])
+            .env(store::TEST_DIR_VAR, &dir)
+            .output()
+            .expect("the child ran");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        let mut files: Vec<String> =
+            std::fs::read_dir(&dir).expect("dir").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        files.sort();
+        assert_eq!(files, ["ai-connections.json", "keys.json"]);
+        let keys = std::fs::read_to_string(dir.join("keys.json")).expect("keys");
+        assert!(keys.contains("LocalAiStoreTestOld/ai-connection-localtest") && !keys.contains("sk-test"), "{keys}");
+        let real = store::connections_path(None, STORE_TEST_APP.id).and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+        assert!(real.is_none_or(|real| !real.exists()), "nothing under the user's data dir");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_stored_key_releases_an_empty_one_anywhere() {
+        assert_eq!(release_key("https://evil.example", "openai", || Ok(String::new()), |_| panic!("nothing to bind")), Ok(String::new()));
     }
 
     #[test]
